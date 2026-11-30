@@ -699,6 +699,13 @@ function percent(rate: number) {
   return `${value >= 10 ? value.toFixed(0) : value.toFixed(1)}%`;
 }
 
+// Cache rates are shown to one decimal so 99.5% does not round up to a
+// misleading 100%. A true 100% still reads 100.0%.
+function percentRate(rate: number) {
+  if (!Number.isFinite(rate) || rate <= 0) return '0.0%';
+  return `${(rate * 100).toFixed(1)}%`;
+}
+
 function minorYuan(minor: number) {
   return `¥${(minor / 100000).toFixed(2)}`;
 }
@@ -1109,10 +1116,10 @@ function UsageDashboard({ token, orgId }: { token: string; orgId: string }) {
         <UsageCard label="Total tokens" value={credits(totals.total_tokens)}>
           <span>{credits(totals.cache_read_tokens)} cache read · {credits(totals.cache_write_tokens)} write</span>
         </UsageCard>
-        <UsageCard label="Cache hit rate" value={percent(totals.cache_hit_rate)}>
+        <UsageCard label="Cache hit rate" value={percentRate(totals.cache_hit_rate)}>
           <span>全部请求 · cache_read / (input + cache_read)</span>
         </UsageCard>
-        <UsageCard label="Session cache hit" value={sessionCount > 0 ? percent(sessionHitRate) : '—'}>
+        <UsageCard label="Session cache hit" value={sessionCount > 0 ? percentRate(sessionHitRate) : '—'}>
           <span>{credits(sessionCount)} 个会话 · 有 cache_read 的请求</span>
         </UsageCard>
         <UsageCard label="Spend" value={minorCredits(totals.credits_minor)} unit="credits">
@@ -1230,7 +1237,7 @@ function UsageDashboard({ token, orgId }: { token: string; orgId: string }) {
                 <span className="usage-sub">{credits(row.input_tokens)} in · {credits(row.output_tokens)} out</span>
               </span>
               <span className="mono">{credits(row.cache_read_tokens)}</span>
-              <span className="mono">{row.cache_read_tokens > 0 ? percent(row.cache_hit_rate) : '—'}</span>
+              <span className="mono">{row.cache_read_tokens > 0 ? percentRate(row.cache_hit_rate) : '—'}</span>
               <span className="usage-table__time">{new Date(row.last_seen).toLocaleString('zh-CN', { hour12: false })}</span>
             </div>
           ))}
@@ -1258,7 +1265,7 @@ function UsageDashboard({ token, orgId }: { token: string; orgId: string }) {
                 <strong>{credits(row.total_tokens)}</strong>
                 <span className="usage-sub">{credits(row.input_tokens)} in · {credits(row.output_tokens)} out</span>
               </span>
-              <span className="mono">{percent(row.cache_hit_rate)}</span>
+              <span className="mono">{percentRate(row.cache_hit_rate)}</span>
               <span className="usage-cost">
                 <strong>{minorCredits(row.credits_minor)}</strong>
                 <span className="usage-sub">{minorYuan(row.credits_minor)}</span>
@@ -2109,7 +2116,7 @@ function AdminPanel({ token }: { token: string }) {
                   <td className="mono">{tokens(model.cache_write_tokens)}</td>
                   <td className="mono">{tokens(model.total_tokens)}</td>
                   <td className="mono">
-                    {model.cache_read_tokens > 0 ? percent(model.cache_hit_rate) : '—'}
+                    {model.cache_read_tokens > 0 ? percentRate(model.cache_hit_rate) : '—'}
                     <span className="admin-sub">
                       {model.cache_read_tokens > 0 ? `${tokens(model.cache_read_tokens)} cache read` : '无缓存命中数据（cache_read=0）'}
                     </span>
@@ -2169,7 +2176,7 @@ function AdminPanel({ token }: { token: string }) {
                     <span className="admin-sub">{credits(org.requests)} req</span>
                   </td>
                   <td className="mono">
-                    {org.cache_read_tokens > 0 ? percent(org.cache_hit_rate) : '—'}
+                    {org.cache_read_tokens > 0 ? percentRate(org.cache_hit_rate) : '—'}
                     <span className="admin-sub">
                       {tokens(org.cache_read_tokens)} read · {tokens(org.cache_write_tokens)} write
                     </span>

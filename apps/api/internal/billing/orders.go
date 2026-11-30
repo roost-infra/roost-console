@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type CreditPack struct {
@@ -239,6 +240,13 @@ func (s *Store) CreateOrder(ctx context.Context, orgID, sku string) (Order, erro
 	).Scan(&o.ID, &o.OrgID, &o.OutTradeNo, &o.SKU, &o.AmountCents, &o.Credits, &o.Status, &o.Provider, &o.CreatedAt)
 	_ = kind
 	if err != nil {
+		// A trial is once per organization, not once per plan. The quote
+		// check above closes the common case; the partial unique index closes
+		// the race when two trial checkouts are submitted together.
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "orders_one_trial_per_org" {
+			return Order{}, ErrTrialUsed
+		}
 		return Order{}, err
 	}
 	if pack.Trial {

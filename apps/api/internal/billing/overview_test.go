@@ -32,7 +32,8 @@ func TestAdminEmptyProductSpend(t *testing.T) {
 
 // Cache hit rate is cache_read / (input + cache_read). A zero cache_read with
 // tracked input requests is genuinely 0%, while no data at all is also 0; the
-// client uses tracked_requests to distinguish the two states.
+// client uses tracked_requests to distinguish the two states. A missing input
+// denominator is not a perfect cache, so it also reports 0 rather than 100%.
 func TestAdminCacheHitRate(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -41,7 +42,7 @@ func TestAdminCacheHitRate(t *testing.T) {
 		want  float64
 	}{
 		{"no data", 0, 0, 0},
-		{"cache read only", 100, 0, 1},
+		{"cache read only (missing input)", 100, 0, 0},
 		{"tracked but no cache", 0, 1500, 0},
 		{"half", 500, 500, 0.5},
 		{"partial", 200, 1500, 200.0 / 1700.0},

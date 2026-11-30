@@ -127,10 +127,13 @@ func clampUsageLimit(limit int) int {
 }
 
 func cacheHitRate(cacheRead, input int64) float64 {
-	denom := input + cacheRead
-	if denom <= 0 {
+	if cacheRead <= 0 || input <= 0 {
+		// A provider that omits prompt input gives us no denominator. Treating
+		// cache_read/cache_read as 100% would make a missing field look like a
+		// perfect cache; leave the rate undefined (zero) instead.
 		return 0
 	}
+	denom := input + cacheRead
 	return float64(cacheRead) / float64(denom)
 }
 
@@ -254,16 +257,13 @@ func (s *Store) UsageSummary(ctx context.Context, orgID string, days int) (Usage
 // Preferring cache_read/input for the inclusive shape keeps a warm session at
 // its true ~99% instead of halving it with an input+cache denominator.
 func sessionCacheHitRate(cacheRead, input int64) float64 {
-	if cacheRead <= 0 {
+	if cacheRead <= 0 || input <= 0 {
 		return 0
 	}
-	if input >= cacheRead && input > 0 {
+	if input >= cacheRead {
 		return float64(cacheRead) / float64(input)
 	}
 	denom := input + cacheRead
-	if denom <= 0 {
-		return 0
-	}
 	return float64(cacheRead) / float64(denom)
 }
 
