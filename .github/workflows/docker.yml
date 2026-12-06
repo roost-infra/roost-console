@@ -54,3 +54,46 @@ jobs:
           name: console-api-image
           path: build/console-api-image.tgz
           retention-days: 3
+
+  deploy:
+    needs: console-api
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: console-api-image
+          path: build
+      - name: Configure SSH
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/deploy
+          chmod 600 ~/.ssh/deploy
+          printf '%s\n' "${{ secrets.DEPLOY_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+          ssh-keyscan -H 206.187.220.13 >> ~/.ssh/known_hosts 2>/dev/null
+      - name: Upload image
+        run: |
+          scp -q -i ~/.ssh/deploy -o UserKnownHostsFile=~/.ssh/known_hosts \
+            build/console-api-image.tgz root@206.187.220.13:/tmp/console-api-${{ github.sha }}.tgz
+      - name: Load and restart
+        run: |
+          ssh -i ~/.ssh/deploy -o UserKnownHostsFile=~/.ssh/known_hosts root@206.187.220.13 "bash -s -- ${{ github.sha }}" <<'REMOTE'
+          set -euo pipefail
+          SHA="$1"
+          docker load -i "/tmp/console-api-$SHA.tgz"
+          docker rm -f roost-console-api >/dev/null 2>&1 || true
+          docker run -d --name roost-console-api --network host --restart unless-stopped \
+            --env-file /etc/roost-console/api.env \
+            "ghcr.io/roost-infra/console-api:$SHA" >/dev/null
+          for _ in $(seq 1 30); do
+            if curl -fsS -m 3 http://127.0.0.1:8792/healthz >/dev/null 2>&1; then
+              rm -f "/tmp/console-api-$SHA.tgz"
+              echo "console-api deployed ($SHA)"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::console-api health failed"
+          exit 1
+          REMOTE

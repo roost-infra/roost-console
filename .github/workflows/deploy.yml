@@ -1,6 +1,6 @@
 name: deploy
 
-# Builds the Console web app on a runner and ships the static bundle to 47.82.
+# Builds the Console web app on a runner and ships the static bundle to Hong Kong.
 # The API is deployed separately as a Compose image; this workflow never starts
 # the old systemd API service.
 on:
@@ -60,7 +60,7 @@ jobs:
           merge-multiple: true
       - name: Configure SSH
         env:
-          WEB_HOST: ${{ vars.CONSOLE_WEB_HOST }}
+          WEB_HOST: 206.187.220.13
         run: |
           install -d -m 700 ~/.ssh
           printf '%s\n' "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/deploy
@@ -69,15 +69,15 @@ jobs:
           ssh-keyscan -H "$WEB_HOST" >> ~/.ssh/known_hosts 2>/dev/null
       - name: Upload web artifact
         env:
-          HOST: ${{ vars.CONSOLE_WEB_HOST }}
-          USER: ${{ secrets.DEPLOY_USER }}
+          HOST: 206.187.220.13
+          USER: root
         run: |
           scp -q -i ~/.ssh/deploy -o UserKnownHostsFile=~/.ssh/known_hosts \
             build/console-web.tgz "$USER@$HOST:/tmp/console-web-${{ github.sha }}.tgz"
       - name: Deploy web
         env:
-          HOST: ${{ vars.CONSOLE_WEB_HOST }}
-          USER: ${{ secrets.DEPLOY_USER }}
+          HOST: 206.187.220.13
+          USER: root
           SHA: ${{ github.sha }}
         run: |
           ASSET=$(cat build/index-asset.txt)
@@ -86,7 +86,7 @@ jobs:
           SHA="$1"
           ASSET="$2"
           TS=$(date +%Y%m%d-%H%M%S)
-          SITE_DIR=/opt/roost/apps/site-official
+          SITE_DIR=/opt/roost/site
           WEB_BAK="console.bak-$TS"
 
           prune() {
