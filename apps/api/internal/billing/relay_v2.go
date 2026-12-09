@@ -257,59 +257,66 @@ func (s *Store) RelaySettleV2(ctx context.Context, in RelaySettleInput) (RelayOp
 		return RelayOperation{}, fmt.Errorf("%w: relay=%d console=%d", ErrAmountMismatch, *in.AmountMinor, charge.AmountMinor)
 	}
 
-	var balance, walletReserved int64
+	var balance, walletReserved, fractional int64
 	if err := tx.QueryRow(ctx, `
-		select balance_credits,reserved_credits from billing.wallets where org_id=$1 for update`, orgID).
-		Scan(&balance, &walletReserved); err != nil {
+		select balance_credits,reserved_credits,fractional_minor from billing.wallets where org_id=$1 for update`, orgID).
+		Scan(&balance, &walletReserved, &fractional); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return RelayOperation{}, ErrNotFound
 		}
 		return RelayOperation{}, err
 	}
-	// The most this settlement may debit without stealing other leases' holds:
-	// this lease's own reservation plus the wallet's free balance.
+	// Relay prices in milli-credits. Carry the sub-credit remainder on the
+	// wallet instead of rounding every request up to a whole credit. The
+	// lease's own hold plus the free balance is still the hard ceiling.
 	available := balance - walletReserved
 	maxCharge := reserved + available
+	if maxCharge < 0 {
+		maxCharge = 0
+	}
 	due := charge.AmountCredits
-	charged := due
+	totalMinor := fractional + charge.AmountMinor
+	charged := totalMinor / MinorPerCredit
+	remainder := totalMinor % MinorPerCredit
+	var debt *Debt
 	if charged > maxCharge {
 		charged = maxCharge
-	}
-	if charged < 0 {
-		charged = 0
-	}
-	var debt *Debt
-	if due > charged {
-		debt, err = insertDebt(ctx, tx, orgID, RelayProduct, requestID, due-charged, DebtReasonInsufficientBalance)
-		if err != nil {
-			return RelayOperation{}, err
+		remainder = 0
+		debtMinor := totalMinor - charged*MinorPerCredit
+		if debtMinor > 0 {
+			debtCredits := (debtMinor + MinorPerCredit - 1) / MinorPerCredit
+			debt, err = insertDebt(ctx, tx, orgID, RelayProduct, requestID, debtCredits, DebtReasonInsufficientBalance)
+			if err != nil {
+				return RelayOperation{}, err
+			}
 		}
 	}
 	if _, err := tx.Exec(ctx, `
 		update billing.wallets
 		set balance_credits=greatest(0,balance_credits-$2),
 		    reserved_credits=greatest(0,reserved_credits-$3),
+		    fractional_minor=$4,
 		    version=version+1, updated_at=now()
-		where org_id=$1`, orgID, charged, reserved); err != nil {
+		where org_id=$1`, orgID, charged, reserved, remainder); err != nil {
 		return RelayOperation{}, err
 	}
-	if charged > 0 {
-		tag, err := tx.Exec(ctx, `
-			insert into billing.ledger
-				(org_id,product,delta_credits,reason,ref_id,idempotency_key,
-				 policy_version,settings_version,amount_minor)
-			values ($1,'relay',$2,'relay_usage',$3,$4,$5,$6,$7)
-			on conflict (idempotency_key) do nothing`,
-			orgID, -charged, in.ReservationID, in.IdempotencyKey, priceVersion, settingsVersion, charge.AmountMinor)
-		if err != nil {
-			return RelayOperation{}, err
-		}
-		if tag.RowsAffected() == 0 {
-			// A concurrent settle won after our replay read; roll back and
-			// return the winner's booking.
-			_ = tx.Rollback(ctx)
-			return s.RelayOperation(ctx, in.IdempotencyKey)
-		}
+	// Keep a ledger row even when the whole-credit debit is zero: the
+	// settlement is the audit trail and the replay path uses this row.
+	tag, err := tx.Exec(ctx, `
+		insert into billing.ledger
+			(org_id,product,delta_credits,reason,ref_id,idempotency_key,
+			 policy_version,settings_version,amount_minor)
+		values ($1,'relay',$2,'relay_usage',$3,$4,$5,$6,$7)
+		on conflict (idempotency_key) do nothing`,
+		orgID, -charged, in.ReservationID, in.IdempotencyKey, priceVersion, settingsVersion, charge.AmountMinor)
+	if err != nil {
+		return RelayOperation{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		// A concurrent settle won after our replay read; roll back and
+		// return the winner's booking.
+		_ = tx.Rollback(ctx)
+		return s.RelayOperation(ctx, in.IdempotencyKey)
 	}
 	pricedCharges := PriceToolCharges(settings, charges)
 	if err := insertToolCharges(ctx, tx, orgID, requestID, in.SettlementID, in.ReservationID, pricedCharges); err != nil {
