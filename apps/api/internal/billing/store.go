@@ -109,9 +109,33 @@ func slugFor(name string) string {
 	return b.String()
 }
 
+// ensureAuthUser mirrors the Supabase principal into the local auth.users
+// table. The billing tables reference it (organizations.owner_user_id and
+// organization_members.user_id), while the login itself is issued by the
+// hosted Supabase project and is not replicated into this database. Without
+// this row, first login fails with organizations_owner_user_id_fkey.
+func (s *Store) ensureAuthUser(ctx context.Context, userID, email string) error {
+	if strings.TrimSpace(email) == "" {
+		email = userID + "@roost.local"
+	}
+	_, err := s.Pool.Exec(ctx, `
+		insert into auth.users (id,email) values ($1,$2)
+		on conflict (id) do update
+		set email = case
+			when auth.users.email is null or auth.users.email = ''
+			  or auth.users.email like '%@roost.local'
+			then excluded.email
+			else auth.users.email
+		end`, userID, email)
+	return err
+}
+
 // EnsureOrg returns the user's first organization, creating a personal org,
 // wallet and free entitlement on first use. No historical users exist.
 func (s *Store) EnsureOrg(ctx context.Context, userID, email string) (Org, error) {
+	if err := s.ensureAuthUser(ctx, userID, email); err != nil {
+		return Org{}, err
+	}
 	org, err := s.orgForUser(ctx, userID)
 	if err == nil {
 		return org, nil
