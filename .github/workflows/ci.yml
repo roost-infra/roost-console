@@ -26,3 +26,62 @@ jobs:
       - name: Web typecheck and build
         working-directory: apps/web
         run: npm run build
+  # The Go tests above run without ROOST_TEST_DATABASE_URL, so every *_db_test.go
+  # skips. That is how a billing regression shipped with a green build: the DB
+  # tests that encoded the money contract never executed. This job gives them a
+  # real Postgres.
+  db-test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: roost_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      ROOST_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/roost_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: apps/api/go.sum
+      - name: Prepare the database
+        run: ./scripts/db-bootstrap.sh "$ROOST_TEST_DATABASE_URL"
+      - name: Go tests against Postgres
+        working-directory: apps/api
+        run: go test ./...
+      - name: Assert the DB suites actually ran
+        working-directory: apps/api
+        run: |
+          # Silence here would rebuild the original blind spot. Some skips are
+          # legitimate (TestPriceBookSeedGolden is opt-in via its own CSV path),
+          # so assert the database-backed suites positively instead of counting
+          # skips.
+          go test ./internal/billing -count=1 -v > /tmp/billing.log 2>&1 || {
+            cat /tmp/billing.log; exit 1; }
+          missing=0
+          for name in \
+            TestBillingV2Acceptance \
+            TestRelaySettleV2DBFractionalCarryNoOvercharge \
+            TestRelaySettleV2DBReplayExactMinor \
+            TestRelaySettleV2DBPartialDebtAndExpired
+          do
+            if ! grep -q -- "^--- PASS: $name " /tmp/billing.log; then
+              echo "::error::$name did not run; ROOST_TEST_DATABASE_URL is not reaching the DB tests"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            grep -E '^--- (SKIP|PASS|FAIL): ' /tmp/billing.log | head -40
+            exit 1
+          fi
+
