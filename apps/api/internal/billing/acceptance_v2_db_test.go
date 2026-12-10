@@ -89,9 +89,30 @@ func TestBillingV2Acceptance(t *testing.T) {
 			t.Fatalf("relay minor=%d dslpha minor=%d must match exactly",
 				relayOp.AmountMinor, dslphaResult.AmountMinor)
 		}
-		if relayOp.Amount != 180 || relayOp.AmountMinor != 179_653 {
-			t.Fatalf("contract golden changed: credits=%d minor=%d want 180/179653",
+		// 179_653 minor is 179.653 credits. The relay carries the sub-credit
+		// remainder on the wallet, so it debits the floor (179) while dslpha,
+		// which still rounds a run up to whole credits, debits the ceil (180).
+		// That one-credit gap is the tolerance asserted above.
+		if relayOp.Amount != 179 || relayOp.AmountMinor != 179_653 {
+			t.Fatalf("contract golden changed: credits=%d minor=%d want 179/179653",
 				relayOp.Amount, relayOp.AmountMinor)
+		}
+		// The lease row must record the debit the ledger booked, otherwise
+		// `settled_credits` reports up to one credit more than the wallet lost.
+		var settledCredits int64
+		var ledgerDelta int64
+		if err := pool.QueryRow(ctx, `
+			select l.settled_credits, g.delta_credits
+			from billing.usage_leases l
+			join billing.ledger g on g.ref_id=l.id::text and g.reason='relay_usage'
+			where l.id=$1`, relayOp.ReservationID).Scan(&settledCredits, &ledgerDelta); err != nil {
+			t.Fatalf("read lease+ledger: %v", err)
+		}
+		if ledgerDelta != -relayOp.Amount {
+			t.Fatalf("ledger delta=%d want %d", ledgerDelta, -relayOp.Amount)
+		}
+		if settledCredits != -ledgerDelta {
+			t.Fatalf("settled_credits=%d want %d (must equal the ledger debit)", settledCredits, -ledgerDelta)
 		}
 	})
 
@@ -139,12 +160,17 @@ func TestBillingV2Acceptance(t *testing.T) {
 		if err != nil {
 			t.Fatalf("settle expired: %v", err)
 		}
-		if op.Amount != 2 || op.AmountMinor != 1_179 {
-			t.Fatalf("expired op=%+v want 2 credits / 1179 minor", op)
+		// 1179 minor is 1.179 credits: 1 credit is debited and 179 minor is
+		// carried on the wallet for a later settlement.
+		if op.Amount != 1 || op.AmountMinor != 1_179 {
+			t.Fatalf("expired op=%+v want 1 credit / 1179 minor", op)
 		}
 		balance, reserved := walletState(t, pool, orgID)
-		if balance != 198 || reserved != 0 {
-			t.Fatalf("wallet balance=%d reserved=%d want 198/0", balance, reserved)
+		if balance != 199 || reserved != 0 {
+			t.Fatalf("wallet balance=%d reserved=%d want 199/0", balance, reserved)
+		}
+		if carried := fractionalMinor(t, pool, orgID); carried != 179 {
+			t.Fatalf("fractional_minor=%d want 179 (the carried sub-credit value)", carried)
 		}
 	})
 
@@ -171,8 +197,11 @@ func TestBillingV2Acceptance(t *testing.T) {
 		if err != nil {
 			t.Fatalf("settle: %v", err)
 		}
-		if op.Amount != 180 || len(op.Debts) != 1 || op.Debts[0].AmountCredits != 30 {
-			t.Fatalf("op=%+v want due=180 debt=30", op)
+		// The priced amount is 179.653 credits, so the wallet's floor debit is
+		// 179 — still more than the 150 on hand, so the debit is capped at 150
+		// and the rest becomes debt. Amount reports what actually moved.
+		if op.Amount != 150 || len(op.Debts) != 1 || op.Debts[0].AmountCredits != 30 {
+			t.Fatalf("op=%+v want charged=150 debt=30", op)
 		}
 		var ledgerDelta int64
 		if err := pool.QueryRow(ctx, `

@@ -34,11 +34,15 @@ type RelayReservation struct {
 }
 
 type RelayOperation struct {
-	Found           bool
-	Operation       string
-	Status          string
-	ReservationID   string
-	Amount          int64 // credits actually due
+	Found         bool
+	Operation     string
+	Status        string
+	ReservationID string
+	// Amount is the whole credits this operation moved on the wallet. For a
+	// settlement that is the debit the ledger booked, so the live response and
+	// the idempotent replay of the same key always agree. Sub-credit value that
+	// was carried instead of charged shows up only in AmountMinor.
+	Amount          int64
 	AmountMinor     int64 // exact priced minor; 0 on legacy operations
 	PolicyVersion   string
 	SettingsVersion string

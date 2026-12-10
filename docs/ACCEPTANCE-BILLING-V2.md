@@ -15,6 +15,19 @@
 前置：一个**一次性**的 Postgres，应用 `migrations/` 全部迁移并 seed
 `billing.price_book` / `billing.settings`（ver `2026-11-25.1` 或测试版本）。
 
+迁移是按 Supabase 写的（引用 `auth.users` 和 `anon` / `roost_api` 等角色），
+空库直接跑会挂。用引导脚本一次建好：
+
+```bash
+createdb roost_test
+./scripts/db-bootstrap.sh 'postgres://user:pass@127.0.0.1:5432/roost_test'
+```
+
+CI 的 `db-test` job 走的是同一个脚本（`.github/workflows/ci.yml`）。不设
+`ROOST_TEST_DATABASE_URL` 时这批 DB 测试会整体 skip —— 这正是 11ded1c 的记账
+回归能带着绿灯进生产的原因：`ci.yml` 的 `test` job 没有数据库，20 个 DB 测试
+函数一个都没执行。CI 现在有一个 job 断言它们真的跑过。
+
 ```bash
 cd console-main/apps/api
 
