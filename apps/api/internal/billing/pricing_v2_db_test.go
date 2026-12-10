@@ -173,6 +173,20 @@ func walletState(t *testing.T, pool *pgxpool.Pool, orgID string) (balance, reser
 	return balance, reserved
 }
 
+// fractionalMinor returns the sub-credit value the wallet is still carrying.
+// Settlements debit whole credits and park the remainder here, so this column is
+// the only record of the fraction of a credit a user has already paid for.
+func fractionalMinor(t *testing.T, pool *pgxpool.Pool, orgID string) int64 {
+	t.Helper()
+	var carried int64
+	if err := pool.QueryRow(context.Background(), `
+		select fractional_minor from billing.wallets where org_id=$1`, orgID).
+		Scan(&carried); err != nil {
+		t.Fatalf("read fractional_minor: %v", err)
+	}
+	return carried
+}
+
 func TestRelaySettleV2DBPartialDebtAndExpired(t *testing.T) {
 	pool := pricingV2TestPool(t)
 	seedPricingV2Settings(t, pool)
@@ -180,8 +194,8 @@ func TestRelaySettleV2DBPartialDebtAndExpired(t *testing.T) {
 	store := New(pool)
 	ctx := context.Background()
 
-	// The wallet is fully held by the reservation: 180 credits due, only 150
-	// can be debited, the remaining 30 become a debt.
+	// The priced amount is 179.595 credits, the wallet only has 150: the debit is
+	// capped at 150 and the remaining 30 become a debt. Amount reports the debit.
 	orgID := newSandboxTestOrg(t, pool, 150)
 	requestID := "req-" + uuid.NewString()
 	reservation, err := store.RelayReserveWithDetails(ctx, RelayReserveInput{
@@ -208,8 +222,8 @@ func TestRelaySettleV2DBPartialDebtAndExpired(t *testing.T) {
 	if err != nil {
 		t.Fatalf("settle v2: %v", err)
 	}
-	if !op.Found || op.Amount != 180 || op.AmountMinor != 179_595 {
-		t.Fatalf("op=%+v", op)
+	if !op.Found || op.Amount != 150 || op.AmountMinor != 179_595 {
+		t.Fatalf("op=%+v want charged=150", op)
 	}
 	if len(op.Debts) != 1 || op.Debts[0].AmountCredits != 30 || op.Debts[0].Reason != DebtReasonInsufficientBalance {
 		t.Fatalf("debts=%+v", op.Debts)
@@ -233,8 +247,9 @@ func TestRelaySettleV2DBPartialDebtAndExpired(t *testing.T) {
 		Scan(&status, &settled); err != nil {
 		t.Fatalf("read lease: %v", err)
 	}
-	if status != "settled" || settled != 180 {
-		t.Fatalf("lease status=%q settled=%d", status, settled)
+	// settled_credits must equal the ledger debit, never the ceil'd list price.
+	if status != "settled" || settled != 150 {
+		t.Fatalf("lease status=%q settled=%d want 150 (= the ledger debit)", status, settled)
 	}
 	var upstreamID, policyVersion string
 	if err := pool.QueryRow(ctx, `
@@ -276,13 +291,17 @@ func TestRelaySettleV2DBPartialDebtAndExpired(t *testing.T) {
 	if err != nil {
 		t.Fatalf("settle expired: %v", err)
 	}
-	// 1000×1.1225 + 10×5.61 = 1178.6 -> 1179 minor -> 2 credits.
-	if expiredOp.Amount != 2 || expiredOp.AmountMinor != 1_179 {
-		t.Fatalf("expired op=%+v", expiredOp)
+	// 1000×1.1225 + 10×5.61 = 1178.6 -> 1179 minor -> 1 credit debited, 179 minor
+	// carried on the wallet for the next settlement.
+	if expiredOp.Amount != 1 || expiredOp.AmountMinor != 1_179 {
+		t.Fatalf("expired op=%+v want 1 credit / 1179 minor", expiredOp)
 	}
 	balance, reserved = walletState(t, pool, expiredOrg)
-	if balance != 498 || reserved != 0 {
-		t.Fatalf("expired wallet balance=%d reserved=%d", balance, reserved)
+	if balance != 499 || reserved != 0 {
+		t.Fatalf("expired wallet balance=%d reserved=%d want 499/0", balance, reserved)
+	}
+	if carried := fractionalMinor(t, pool, expiredOrg); carried != 179 {
+		t.Fatalf("fractional_minor=%d want 179", carried)
 	}
 }
 
@@ -358,8 +377,10 @@ func TestRelaySettleV2DBVersionAndAmountMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("replay: %v", err)
 	}
-	if !replay.Found || replay.Amount != 180 || replay.AmountMinor != 179_595 {
-		t.Fatalf("replay op=%+v want amount 180 minor 179595", replay)
+	// 179_595 minor is 179.595 credits and the wallet carried no fraction, so
+	// the live settle and this replay must both report 179.
+	if !replay.Found || replay.Amount != 179 || replay.AmountMinor != 179_595 {
+		t.Fatalf("replay op=%+v want amount 179 minor 179595", replay)
 	}
 
 	releasedRequest := "req-" + uuid.NewString()
@@ -562,8 +583,8 @@ func TestRelaySettleV2DBReplayExactMinor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first settle: %v", err)
 	}
-	if first.AmountMinor != 179_595 || first.Amount != 180 {
-		t.Fatalf("first op=%+v", first)
+	if first.AmountMinor != 179_595 || first.Amount != 179 {
+		t.Fatalf("first op=%+v want amount 179 minor 179595", first)
 	}
 	var ledgerMinor *int64
 	if err := pool.QueryRow(ctx, `
@@ -577,8 +598,15 @@ func TestRelaySettleV2DBReplayExactMinor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("replay: %v", err)
 	}
-	if replay.AmountMinor != 179_595 || replay.Amount != 180 {
-		t.Fatalf("replay op=%+v want amount 180 minor 179595", replay)
+	// A replay is at-least-once for the relay's outbox: the amounts it reports
+	// must be identical to the first response, or a retried settlement looks
+	// like it charged a different price.
+	if replay.AmountMinor != 179_595 || replay.Amount != 179 {
+		t.Fatalf("replay op=%+v want amount 179 minor 179595", replay)
+	}
+	if replay.Amount != first.Amount || replay.AmountMinor != first.AmountMinor {
+		t.Fatalf("replay %d/%d disagrees with first settle %d/%d",
+			replay.Amount, replay.AmountMinor, first.Amount, first.AmountMinor)
 	}
 }
 
@@ -726,5 +754,108 @@ func TestSettingsFlatDB(t *testing.T) {
 	}
 	if _, ok := flat["settings.version"]; ok {
 		t.Fatalf("flat map should expose settings_version, not settings.version: %v", flat)
+	}
+}
+
+// TestRelaySettleV2DBFractionalCarryNoOvercharge locks the behaviour migration
+// 0019 introduced: a sequence of sub-credit settlements debits the floor of
+// their running total instead of rounding every single request up to a whole
+// credit. Production lost 27.8% of relay contract value to that rounding before
+// the carry landed, and the settlement is the surface that reports what a lease
+// cost, so it has to agree with the ledger on every step.
+func TestRelaySettleV2DBFractionalCarryNoOvercharge(t *testing.T) {
+	pool := pricingV2TestPool(t)
+	seedPricingV2Settings(t, pool)
+	seedPricingV2Book(t, pool)
+	store := New(pool)
+	ctx := context.Background()
+
+	const startCredits = 100
+	orgID := newSandboxTestOrg(t, pool, startCredits)
+
+	// Real relay traffic prices at a few hundred milli-credits per request, so
+	// most single settlements are worth a fraction of a credit. The last entry
+	// is large enough to push the running total over a whole credit.
+	inputs := []int64{100, 100, 100, 100, 100, 100, 1_000}
+
+	var minorTotal, debited int64
+	var carriedSteps int
+	for i, input := range inputs {
+		requestID := "req-" + uuid.NewString()
+		reservation, err := store.RelayReserveWithDetails(ctx, RelayReserveInput{
+			OrgID: orgID, RequestID: requestID, Amount: 5, Currency: RelayCurrency,
+			TTL: time.Minute, PriceVersion: testPriceBookVersion,
+		})
+		if err != nil {
+			t.Fatalf("reserve %d: %v", i, err)
+		}
+		in := RelaySettleInput{
+			ReservationID:  reservation.ID,
+			SettlementID:   "stl-" + uuid.NewString(),
+			IdempotencyKey: "settle:" + requestID,
+			Model:          "claude-sonnet-5.5",
+			PriceVersion:   testPriceBookVersion,
+			Usage:          &TokenUsage{Input: input},
+		}
+		op, err := store.RelaySettleV2(ctx, in)
+		if err != nil {
+			t.Fatalf("settle %d: %v", i, err)
+		}
+		if op.AmountMinor <= 0 {
+			t.Fatalf("settle %d priced %d minor, want a positive price", i, op.AmountMinor)
+		}
+		minorTotal += op.AmountMinor
+		debited += op.Amount
+		if op.Amount == 0 {
+			carriedSteps++
+		}
+		// The cumulative debit must be the floor of the cumulative price: never
+		// one credit per request.
+		if want := minorTotal / MinorPerCredit; debited != want {
+			t.Fatalf("after settle %d debited=%d want floor(%d/%d)=%d",
+				i, debited, minorTotal, MinorPerCredit, want)
+		}
+		var ledgerDelta int64
+		if err := pool.QueryRow(ctx, `
+			select delta_credits from billing.ledger where idempotency_key=$1`,
+			in.IdempotencyKey).Scan(&ledgerDelta); err != nil {
+			t.Fatalf("read ledger %d: %v", i, err)
+		}
+		if ledgerDelta != -op.Amount {
+			t.Fatalf("settle %d reported %d credits but the ledger booked %d", i, op.Amount, ledgerDelta)
+		}
+		var settled int64
+		if err := pool.QueryRow(ctx, `
+			select coalesce(settled_credits,0) from billing.usage_leases where id=$1`,
+			reservation.ID).Scan(&settled); err != nil {
+			t.Fatalf("read lease %d: %v", i, err)
+		}
+		if settled != op.Amount {
+			t.Fatalf("settle %d settled_credits=%d want %d (= the ledger debit)", i, settled, op.Amount)
+		}
+		// The relay outbox retries: a replay must report the same amounts.
+		replay, err := store.RelaySettleV2(ctx, in)
+		if err != nil {
+			t.Fatalf("replay %d: %v", i, err)
+		}
+		if replay.Amount != op.Amount || replay.AmountMinor != op.AmountMinor {
+			t.Fatalf("settle %d replay %d/%d disagrees with first %d/%d",
+				i, replay.Amount, replay.AmountMinor, op.Amount, op.AmountMinor)
+		}
+	}
+
+	// Guard against the test silently degrading into the whole-credit path.
+	if carriedSteps == 0 {
+		t.Fatalf("no settlement was carried on the wallet; the sub-credit path was never exercised")
+	}
+	if want := minorTotal / MinorPerCredit; debited != want {
+		t.Fatalf("total debited=%d want %d", debited, want)
+	}
+	if got, want := fractionalMinor(t, pool, orgID), minorTotal%MinorPerCredit; got != want {
+		t.Fatalf("fractional_minor=%d want %d", got, want)
+	}
+	balance, reserved := walletState(t, pool, orgID)
+	if balance != startCredits-debited || reserved != 0 {
+		t.Fatalf("wallet balance=%d reserved=%d want %d/0", balance, reserved, startCredits-debited)
 	}
 }

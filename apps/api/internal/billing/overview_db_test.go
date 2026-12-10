@@ -187,7 +187,9 @@ func TestAdminOverviewDB(t *testing.T) {
 	assertDelta("relay spend", after.Totals.ProductSpendCredits["relay"]-before.Totals.ProductSpendCredits["relay"], 5_000_100)
 	assertDelta("market spend", after.Totals.ProductSpendCredits["market"]-before.Totals.ProductSpendCredits["market"], 200)
 	assertDelta("memory spend", after.Totals.ProductSpendCredits["causal-memory"]-before.Totals.ProductSpendCredits["causal-memory"], 50)
-	assertDelta("dslpha spend", after.Totals.ProductSpendCredits["dslpha"]-before.Totals.ProductSpendCredits["dslpha"], 70)
+	// The map is keyed by the ledger's own product value ("dsalpha"); the
+	// dslpha_* field names are only the wire compatibility surface.
+	assertDelta("dsalpha spend", after.Totals.ProductSpendCredits["dsalpha"]-before.Totals.ProductSpendCredits["dsalpha"], 70)
 	assertDelta("credits consumed", after.Totals.CreditsConsumed-before.Totals.CreditsConsumed, 5_000_420)
 
 	assertDelta("tracked requests", after.Totals.Tokens.TrackedRequests-before.Totals.Tokens.TrackedRequests, 3)

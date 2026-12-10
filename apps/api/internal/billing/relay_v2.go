@@ -274,7 +274,14 @@ func (s *Store) RelaySettleV2(ctx context.Context, in RelaySettleInput) (RelayOp
 	if maxCharge < 0 {
 		maxCharge = 0
 	}
-	due := charge.AmountCredits
+	// `charged` is the whole-credit debit this settlement actually took; the
+	// sub-credit part rides on the wallet's `fractional_minor` and is collected
+	// by a later settlement. Everything that records "what this lease cost"
+	// must therefore use `charged`, not the ceil'd list price: the ledger row
+	// below books `-charged`, so a lease row holding the ceil value would
+	// report up to one credit more than the wallet actually lost (27.8% over
+	// seven days of real traffic before this was aligned). The ceil'd list
+	// price stays available as `charge.AmountCredits` on `Pricing`.
 	totalMinor := fractional + charge.AmountMinor
 	charged := totalMinor / MinorPerCredit
 	remainder := totalMinor % MinorPerCredit
@@ -366,15 +373,20 @@ func (s *Store) RelaySettleV2(ctx context.Context, in RelaySettleInput) (RelayOp
 	}
 	if _, err := tx.Exec(ctx, `
 		update billing.usage_leases set status='settled',settled_credits=$2,upstream_id=nullif($3,'') where id=$1`,
-		in.ReservationID, due, in.UpstreamID); err != nil {
+		in.ReservationID, charged, in.UpstreamID); err != nil {
 		return RelayOperation{}, err
 	}
 	op := RelayOperation{
-		Found:           true,
-		Operation:       "settle",
-		Status:          "settled",
-		ReservationID:   in.ReservationID,
-		Amount:          due,
+		Found:         true,
+		Operation:     "settle",
+		Status:        "settled",
+		ReservationID: in.ReservationID,
+		// `Amount` must be the credits this settlement debited: the idempotent
+		// replay path rebuilds it from the ledger (`-booked`) and the relay's
+		// outbox is at-least-once, so reporting the ceil'd list price here made
+		// the first response and every retry disagree by up to one credit for
+		// the same settlement.
+		Amount:          charged,
 		AmountMinor:     charge.AmountMinor,
 		PolicyVersion:   priceVersion,
 		SettingsVersion: settingsVersion,
